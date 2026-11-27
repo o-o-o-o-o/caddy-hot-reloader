@@ -38,4 +38,5 @@ Caddyfile.personal
 .env.local
 
 # CI artifacts
-release.tar.gz/backlog/
+release.tar.gz
+/backlog/
