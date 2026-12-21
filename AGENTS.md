@@ -31,3 +31,13 @@ Install only through Homebrew. Do not copy a built `./caddy` over an installed b
 - The two Caddyfiles differ. `uuu` (`~/🍇/Dotfiles/uuu/Caddyfile`, in git) writes `{$SITE_TLD:uuu}` and has one `hot_reloader` block. `why` (`/opt/homebrew/etc/Caddyfile`, not in git) writes `.why` in full and has four. Edit each for its machine.
 - `hot_reloader` injects before the first `</body>`, even inside an inline script string.
 - `caddy.prev` is a copy of the old v2.11.7 binary. It is not installed. The README rollback steps copy to `/opt/homebrew/bin/caddy`, which no longer exists on `why`. Roll back through brew.
+
+<!-- BACKLOG.MD GUIDELINES START -->
+<!-- backlog.md-instructions-version: 2.0.0 -->
+## Backlog.md
+
+This project uses Backlog.md for tasks (plans, acceptance criteria, Q&A), drafts, milestones, docs and project decisions.
+
+- `backlog agent-instructions` — Start here for Backlog work.
+- `backlog <command> --help` — Commands and options (record changes via CLI only).
+<!-- BACKLOG.MD GUIDELINES END -->
