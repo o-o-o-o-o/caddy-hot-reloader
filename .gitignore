@@ -39,4 +39,4 @@ Caddyfile.personal
 
 # CI artifacts
 release.tar.gz
-/backlog/
+/tasks/
