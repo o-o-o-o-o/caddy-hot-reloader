@@ -1,6 +1,7 @@
 package hotreloader
 
 import (
+	"bytes"
 	"html"
 	"net/http"
 	"os"
@@ -150,7 +151,7 @@ func (h *HotReloader) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 	}
 
 	// Flush buffered response after handler completes
-	defer wrapper.Flush()
+	defer wrapper.finish()
 
 	return next.ServeHTTP(wrapper, r)
 }
@@ -293,7 +294,8 @@ func (h *HotReloader) headScriptTag() (string, error) {
 }
 
 // responseWrapper wraps http.ResponseWriter to inject client script
-// It buffers HTML responses to inject the script cleanly
+// It buffers HTML responses to inject the script cleanly. A flush sends the
+// buffered part at once, so a streamed page ends up byte-identical to a buffered one.
 type responseWrapper struct {
 	http.ResponseWriter
 	host          string
@@ -303,8 +305,12 @@ type responseWrapper struct {
 	isHTMXRequest bool
 	wroteHeader   bool
 	statusCode    int
-	buffer        []byte
+	buffer        []byte // HTML not yet sent
 	shouldInject  bool
+	headerSent    bool
+	headDone      bool
+	size          int // bytes received from the backend
+	sent          int // bytes sent before the final part
 }
 
 func (rw *responseWrapper) WriteHeader(statusCode int) {
@@ -338,63 +344,121 @@ func (rw *responseWrapper) Write(b []byte) (int, error) {
 	// If we should inject, buffer the response
 	if rw.shouldInject {
 		rw.buffer = append(rw.buffer, b...)
+		rw.size += len(b)
 		return len(b), nil
 	}
 
 	return rw.ResponseWriter.Write(b)
 }
 
-// Flush writes the buffered response with injected script
+// Flush implements http.Flusher.
 func (rw *responseWrapper) Flush() {
-	if rw.shouldInject && len(rw.buffer) == 0 {
-		// Empty body: nothing to inject, but the header must still reach the client
-		rw.ResponseWriter.WriteHeader(rw.statusCode)
-		return
+	_ = rw.FlushError()
+}
+
+// FlushError sends everything received so far to the client. For HTML it keeps
+// back </body> and what follows, and a tag that is not complete yet.
+func (rw *responseWrapper) FlushError() error {
+	if !rw.wroteHeader {
+		rw.WriteHeader(200)
 	}
 	if rw.shouldInject {
-		body := string(rw.buffer)
-
-		if hs := rw.hotReloader.HeadScript; hs != "" {
-			if tag, err := rw.hotReloader.headScriptTag(); err != nil {
-				if rw.hotReloader.headFile.warned.CompareAndSwap(false, true) {
-					rw.hotReloader.logger.Warn("head_script file not readable, not injected",
-						zap.String("host", rw.host),
-						zap.String("head_script", hs),
-						zap.Error(err))
-				}
-			} else if b, ok := injectHeadTag(body, tag); ok {
-				body = b
-			} else {
-				rw.hotReloader.logger.Warn("no <head> tag found, head_script not injected",
-					zap.String("host", rw.host),
-					zap.String("head_script", hs))
-			}
+		n := flushableLen(rw.buffer)
+		if n == 0 {
+			return nil
 		}
-
-		// Inject script before </body>
-		if idx := strings.LastIndex(body, "</body>"); idx != -1 {
-			injected := body[:idx] + clientScript + body[idx:]
-			rw.hotReloader.logger.Info("injected hot reload script",
-				zap.String("host", rw.host),
-				zap.Int("original_size", len(rw.buffer)),
-				zap.Int("injected_size", len(injected)))
-
-			// Now write header and body
-			rw.ResponseWriter.WriteHeader(rw.statusCode)
-			rw.ResponseWriter.Write([]byte(injected))
-		} else {
-			// No </body> found, append diagnostic console error
-			rw.hotReloader.logger.Warn("no </body> tag found, appending diagnostic script",
-				zap.String("host", rw.host),
-				zap.Int("size", len(rw.buffer)))
-
-			diagnosticScript := `<script>console.error("[c\u2668\ufe0fddy] Failed to inject script: no closing </body> tag found. Check server HTML output.");</script>`
-			injected := body + diagnosticScript
-
-			rw.ResponseWriter.WriteHeader(rw.statusCode)
-			rw.ResponseWriter.Write([]byte(injected))
+		written, err := rw.send(rw.injectHead(string(rw.buffer[:n]), false))
+		if err != nil {
+			return err
 		}
+		rw.sent += written
+		rw.buffer = rw.buffer[n:]
 	}
+	return http.NewResponseController(rw.ResponseWriter).Flush()
+}
+
+// flushableLen returns how much of the buffered HTML can leave before the end.
+func flushableLen(b []byte) int {
+	if i := bytes.LastIndex(b, []byte("</body>")); i != -1 {
+		return i
+	}
+	if i := bytes.LastIndexByte(b, '<'); i != -1 && bytes.IndexByte(b[i:], '>') == -1 {
+		return i
+	}
+	return len(b)
+}
+
+// send writes the held header once, then part.
+func (rw *responseWrapper) send(part string) (int, error) {
+	if !rw.headerSent {
+		rw.headerSent = true
+		rw.ResponseWriter.WriteHeader(rw.statusCode)
+	}
+	if part == "" {
+		return 0, nil
+	}
+	return rw.ResponseWriter.Write([]byte(part))
+}
+
+// injectHead puts the head_script tag into the first part that has <head>.
+// last marks the final part, where a missing <head> is reported.
+func (rw *responseWrapper) injectHead(part string, last bool) string {
+	hs := rw.hotReloader.HeadScript
+	if hs == "" || rw.headDone || (!last && !headOpenTag.MatchString(part)) {
+		return part
+	}
+	rw.headDone = true
+
+	tag, err := rw.hotReloader.headScriptTag()
+	if err != nil {
+		if rw.hotReloader.headFile.warned.CompareAndSwap(false, true) {
+			rw.hotReloader.logger.Warn("head_script file not readable, not injected",
+				zap.String("host", rw.host),
+				zap.String("head_script", hs),
+				zap.Error(err))
+		}
+		return part
+	}
+	if b, ok := injectHeadTag(part, tag); ok {
+		return b
+	}
+	rw.hotReloader.logger.Warn("no <head> tag found, head_script not injected",
+		zap.String("host", rw.host),
+		zap.String("head_script", hs))
+	return part
+}
+
+// finish sends the rest of the response with the script injected.
+func (rw *responseWrapper) finish() {
+	if !rw.shouldInject {
+		return
+	}
+	if rw.size == 0 {
+		// Empty body: nothing to inject, but the header must still reach the client
+		rw.send("")
+		return
+	}
+
+	body := rw.injectHead(string(rw.buffer), true)
+
+	// Inject script before </body>
+	if idx := strings.LastIndex(body, "</body>"); idx != -1 {
+		injected := body[:idx] + clientScript + body[idx:]
+		rw.hotReloader.logger.Info("injected hot reload script",
+			zap.String("host", rw.host),
+			zap.Int("original_size", rw.size),
+			zap.Int("injected_size", rw.sent+len(injected)))
+		rw.send(injected)
+		return
+	}
+
+	// No </body> found, append diagnostic console error
+	rw.hotReloader.logger.Warn("no </body> tag found, appending diagnostic script",
+		zap.String("host", rw.host),
+		zap.Int("size", rw.size))
+
+	diagnosticScript := `<script>console.error("[c\u2668\ufe0fddy] Failed to inject script: no closing </body> tag found. Check server HTML output.");</script>`
+	rw.send(body + diagnosticScript)
 }
 
 func parseCaddyfile(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
