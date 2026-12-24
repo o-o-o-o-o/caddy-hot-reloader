@@ -2,6 +2,7 @@ package hotreloader
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -30,7 +32,7 @@ func serveHTML(t *testing.T, h *HotReloader, html string) (string, []observer.Lo
 	rw.Header().Set("Content-Type", "text/html")
 	rw.WriteHeader(200)
 	rw.Write([]byte(html))
-	rw.Flush()
+	rw.finish()
 
 	return rec.Body.String(), logs.All()
 }
@@ -139,13 +141,13 @@ func (s *headerSpy) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
-func TestFlushEmptyHTMLBodyWritesHeader(t *testing.T) {
+func TestFinishEmptyHTMLBodyWritesHeader(t *testing.T) {
 	h := &HotReloader{logger: zap.NewNop()}
 	spy := &headerSpy{ResponseWriter: httptest.NewRecorder()}
 	rw := &responseWrapper{ResponseWriter: spy, host: "test.example", hotReloader: h, expectsHTML: true}
 	rw.Header().Set("Content-Type", "text/html")
 	rw.WriteHeader(200)
-	rw.Flush()
+	rw.finish()
 
 	if spy.status != 200 {
 		t.Fatalf("WriteHeader not forwarded for empty body, status = %d", spy.status)
@@ -246,7 +248,7 @@ func TestHeadScriptFileUnreadableWarnsOnce(t *testing.T) {
 		rw.Header().Set("Content-Type", "text/html")
 		rw.WriteHeader(200)
 		rw.Write([]byte(`<head></head><body></body>`))
-		rw.Flush()
+		rw.finish()
 	}
 	if n := logs.Len(); n != 1 {
 		t.Fatalf("want 1 warning for 3 responses, got %d", n)
@@ -266,5 +268,106 @@ func TestHeadScriptFileMissingWarnsAndKeepsClient(t *testing.T) {
 	}
 	if !strings.Contains(got, clientScript) {
 		t.Fatal("reload client missing")
+	}
+}
+
+// streamParts writes each part, flushes after it, and returns what the client
+// has after each flush and after the handler ends.
+func streamParts(t *testing.T, h *HotReloader, contentType string, parts ...string) ([]string, string) {
+	t.Helper()
+	if h.logger == nil {
+		h.logger = zap.NewNop()
+	}
+	rec := httptest.NewRecorder()
+	rw := &responseWrapper{ResponseWriter: rec, host: "test.example", hotReloader: h}
+	rw.Header().Set("Content-Type", contentType)
+	rw.WriteHeader(200)
+	var seen []string
+	for _, p := range parts {
+		before := rec.Body.Len()
+		rec.Flushed = false
+		rw.Write([]byte(p))
+		if err := http.NewResponseController(rw).Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if !rec.Flushed && rec.Body.Len() > before {
+			t.Fatalf("part %q written but not flushed", p)
+		}
+		seen = append(seen, rec.Body.String())
+	}
+	rw.finish()
+	return seen, rec.Body.String()
+}
+
+func TestFlushForwardsNonHTML(t *testing.T) {
+	seen, got := streamParts(t, &HotReloader{}, "text/event-stream", "data: 1\n\n", "data: 2\n\n")
+	if seen[0] != "data: 1\n\n" || got != "data: 1\n\ndata: 2\n\n" {
+		t.Fatalf("after first flush %q, at end %q", seen[0], got)
+	}
+}
+
+func TestStreamedHTMLMatchesBufferedHTML(t *testing.T) {
+	const page = `<!doctype html><html><head lang="x"><title>t</title></head><body><p>one</p><p>two</p></body></html>`
+	h := &HotReloader{HeadScript: "/faults.js"}
+	want, _ := serveHTML(t, h, page)
+	// every two-part split, so that each tag is cut in each place
+	for i := 1; i < len(page); i++ {
+		_, got := streamParts(t, h, "text/html", page[:i], page[i:])
+		if got != want {
+			t.Fatalf("split at %d: body = %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestStreamedHTMLSendsPartsBeforeEnd(t *testing.T) {
+	seen, got := streamParts(t, &HotReloader{}, "text/html", "<html><body><p>one</p>", "<p>two</p></bo", "dy></html>")
+	if seen[0] != "<html><body><p>one</p>" {
+		t.Fatalf("after first flush %q", seen[0])
+	}
+	if !strings.HasSuffix(seen[1], "<p>two</p>") {
+		t.Fatalf("after second flush %q", seen[1])
+	}
+	want := "<html><body><p>one</p><p>two</p>" + clientScript + "</body></html>"
+	if got != want {
+		t.Fatalf("body = %q, want %q", got, want)
+	}
+}
+
+func TestStreamedHTMLWithoutBodyTagGetsDiagnosticOnce(t *testing.T) {
+	_, got := streamParts(t, &HotReloader{}, "text/html", "<p>one</p>", "<p>two</p>")
+	if !strings.HasPrefix(got, "<p>one</p><p>two</p><script>") || strings.Count(got, "Failed to inject") != 1 {
+		t.Fatalf("body = %q", got)
+	}
+}
+
+func TestServeHTTPSendsFirstPartBeforeHandlerEnds(t *testing.T) {
+	for _, contentType := range []string{"text/event-stream", "text/html"} {
+		t.Run(contentType, func(t *testing.T) {
+			h := &HotReloader{logger: zap.NewNop()}
+			release := make(chan struct{})
+			next := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				w.Header().Set("Content-Type", contentType)
+				io.WriteString(w, "<p>one</p>")
+				http.NewResponseController(w).Flush()
+				<-release
+				return nil
+			})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.ServeHTTP(w, r, next)
+			}))
+			defer srv.Close()
+			defer close(release)
+
+			client := &http.Client{Timeout: 5 * time.Second}
+			res, err := client.Get(srv.URL)
+			if err != nil {
+				t.Fatalf("no response before the handler ended: %v", err)
+			}
+			defer res.Body.Close()
+			first := make([]byte, len("<p>one</p>"))
+			if _, err := io.ReadFull(res.Body, first); err != nil || string(first) != "<p>one</p>" {
+				t.Fatalf("first part = %q, err %v", first, err)
+			}
+		})
 	}
 }
